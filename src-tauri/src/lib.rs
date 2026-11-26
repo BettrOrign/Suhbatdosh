@@ -159,6 +159,7 @@ fn spawn_backend(app: &tauri::AppHandle, port: u16) -> Option<Child> {
 
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(BackendChild(Mutex::new(None)))
         .setup(|app| {
             let port = if cfg!(debug_assertions) && check_health(8123) {

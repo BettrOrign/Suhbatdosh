@@ -24,18 +24,24 @@ backend/          FastAPI + SQLite + Gemini + python-telegram-bot
   app/
     main.py       App assembly + lifespan + admin bootstrap + SPA static serving
     api.py        /api/calls + /api/stats  (the core read/write surface)
-    db.py         All SQL + init_db() migrations + analytics queries (946 lines)
+    db.py         All SQL + init_db() migrations + analytics queries (2567 lines)
     auth.py       PBKDF2 passwords, sessions, get_current_user, require_role
+    crypto.py     Fernet encryption for secrets at rest (SECRET_ENCRYPTION_KEY)
     analysis.py   Gemini scoring → CallAnalysis pydantic schema
     prompts.py    SCORING_SYSTEM_PROMPT (Uzbek). Add new prompts here.
     transcribe.py Mode-aware transcription → transcript + segments (Gemini or local)
     local_stt.py  Thin adapter over local-stt/gigaam.py — availability + fallback
                   reasons only. The model lives in local-stt/, loaded by path.
-    live.py       Gemini Live streaming transcription — CURRENTLY ORPHANED, see gotchas
-    audio.py      ffmpeg normalisation to 16k mono WAV
+    live.py       Old Gemini Live streaming path — ORPHANED. The live path is ico/.
+    audio.py      ffmpeg normalisation to 16k mono WAV + stereo speaker assignment
     zadarma.py    Zadarma REST client (HMAC-SHA1 signing)
-    routes_*.py   auth, clients, ingest, managers, notifications, settings,
-                  sources, zadarma
+    escalation.py Gemini picks the most competent employee for a bad call
+    notifications_dispatcher.py  Gmail/SMTP + Telegram alert delivery
+    job_queue.py  Persistent SQLite-backed transcribe/analyze worker (started in lifespan)
+    telegram_reader.py  Telegram message polling
+    ico/          Live voice operator: engine.py, ai_operator.py, school_db.py, prompt.md
+    routes_*.py   auth, clients, ico, ingest, managers, notifications, rubrics,
+                  settings, sources, telegram, zadarma
     telegram_bot.py  1671 lines: full Telegram UI + APScheduler digests
     reports.py    Telegram text report formatters (consumed only by the bot)
     youtube.py    yt-dlp ingestion
@@ -44,8 +50,11 @@ frontend/         Vite 8 + React 19 + TS + Tailwind v4 + shadcn/ui
   src/lib/        api.ts (single fetch wrapper, cookie+CSRF auth), auth.tsx, types.ts, format.ts
   src/pages/      Analytics, EmployeeHome, MyTasks, Profile, Signup, AcceptInvite,
                   Calls, CallDetail, Clients, ManagersList, ManagersDirections,
-                  ManagersAdmin, Users, Login, Settings, Telegram
-  src/i18n/       i18n.tsx + translations.ts (430 flat keys, en/uz, symmetric)
+                  ManagersAdmin, Users, Login, Settings, Telegram, Escalations, Rubrics
+  src/i18n/       i18n.tsx + translations.ts (flat dotted keys, en/uz, symmetric)
+src-tauri/        Tauri 2 desktop shell (Rust) for Linux + Windows, embeds the
+                  PyInstaller backend sidecar. See "Desktop app" below.
+.github/workflows/  ci.yml (backend+frontend+Rust check), build-desktop.yml (installers)
 nginx/            suhbatdosh.conf, suhbatdoshai.conf (prod vhosts)
 run.sh            One-command launcher. ./run.sh | --netLAN | --stop
 ```
@@ -63,7 +72,7 @@ cp backend/.env.example backend/.env   # set GEMINI_API_KEY at minimum
 - Backend serves `frontend/dist` too, so `:8123` alone is a working app.
 - Vite proxies `/api` → `127.0.0.1:8123` (`frontend/vite.config.ts:14`).
 - Lint: `cd frontend && npm run lint` (oxlint). Typecheck: `npm run build`.
-- Backend tests: `cd backend && uv run pytest` (74 tests, `TestClient`).
+- Backend tests: `cd backend && uv run pytest` (106 tests, `TestClient`).
 - Offline-STT tests are a **separate** suite outside `testpaths`:
   `cd local-stt && ./.venv/bin/python -m pytest tests` (20 tests, no weights needed —
   they inject a fake `decode`). Run both; backend `pytest` will not see them.
@@ -73,18 +82,26 @@ cp backend/.env.example backend/.env   # set GEMINI_API_KEY at minimum
 
 ## Data model (db.py)
 
-11 tables, no ORM, raw sqlite3 with a thread-local connection (`db.py:21`), WAL on.
+19 tables, no ORM, raw sqlite3 with a thread-local connection (`db.py:21`), WAL on.
+Multi-tenant: `org_id` scopes users, clients, calls, tags, invites, settings,
+telegram rows, rubrics, escalations and jobs. Count comes from
+`grep -c 'CREATE TABLE IF NOT EXISTS' backend/app/db.py` — re-check after migrations.
 
+- `organizations`, `org_settings`, `users`, `invites`, `login_attempts`, `sessions`.
 - `users` — `role ∈ {admin, manager, receptionist, yonalish}`. `yonalish` = supervisor
-  ("Masul" in the UI). Also holds `api_token` for machine ingestion.
-- `sessions` — 7-day TTL bearer tokens.
+  ("Masul" in the UI). Also holds `api_token`, `sip_extension`, `job_title`,
+  `department`, `skills`, `supervisor_id` (used by escalation routing).
 - `calls` — the hub. `audio_path` is an **absolute** string path into `data/audio`.
   `transcript`, `segments`, `analysis`, `source_meta` are **JSON text columns**.
   `call_type ∈ {manager, receptionist}`. `source_type ∈ {upload, ingest,
   telegram_voice, telegram_audio, telegram_video, youtube, zadarma}`.
-- `clients` — customer records, `manager_id` owner.
-- `notifications` — in-app bell + action-item rows.
-- `telegram_users`, `tags`, `call_tags`, `youtube_whitelist`, `bot_settings`.
+  `problem_status ∈ {none, open}` — set from score < 50 or `coach_decision=ESCALATE`.
+- `clients` — customer records, `manager_id` owner, plus admissions fields
+  (`student_grade`, `test_date`, `test_location`, `pipeline_stage`) filled from
+  `analysis.lead_extraction`.
+- `notifications`, `escalations` — in-app bell/action items and routed problem alerts.
+- `telegram_users`, `telegram_messages`, `tags`, `call_tags`, `youtube_whitelist`,
+  `bot_settings`, `rubrics`, `audit_logs`, `jobs` (persistent work queue).
 
 Migrations: **no Alembic**. `db.init_db()` does `CREATE TABLE IF NOT EXISTS` then
 `PRAGMA table_info` + `ALTER TABLE ADD COLUMN`. To add a column, append an ALTER in
@@ -93,8 +110,16 @@ retype, or drop anything.
 
 ## The pipeline (the thing you'll break if careless)
 
-Ingest (upload / ingest API / Zadarma sync / Zadarma webhook / Telegram / YouTube)
-→ `_process_call` (api.py:53) → `_analyze_call` (api.py:98).
+Ingest (upload / ingest API / Zadarma sync / Zadarma webhook / Telegram / YouTube /
+Telegram reader) → `_process_call` (api.py:24) → `_analyze_call` (api.py:81).
+
+There are two ways to start those two tasks:
+- `job_queue.enqueue_call_pipeline()` writes `transcribe_call` + `analyze_call` rows
+  into the `jobs` table; the worker started in `main.py:116` claims and runs them.
+  Used by Zadarma sync/webhook (`routes_zadarma.py`) and YouTube (`youtube.py`).
+- `BackgroundTasks` / raw threads, used by upload and reanalyse endpoints.
+
+**Any new ingest path must spawn both tasks, or the call hangs in `queued`.**
 
 Status flow:
 `queued → transcribing → transcribed → analyzing → done | error`
@@ -118,7 +143,19 @@ Status flow:
 - `_analyze_call`: polls up to 30×1s for a transcript, then `Analyzer().analyze()`
   (60s timeout, 5 retries), then a **second** Gemini call `extract_action_items` that
   fans out into `notifications` rows. On success the call's `name` is overwritten by
-  the LLM's `topic`.
+  the LLM's `topic`. It also sets `problem_status=open` when `overall < 50` or
+  `coach_decision=ESCALATE`, enriches the linked client from `lead_extraction`, and
+  calls `escalation.evaluate_and_escalate_call()` (wrapped in try/except so a failed
+  alert never fails the analysis).
+- **`escalation.py`**: for a low score / `ESCALATE` / `uncertain` outcome, Gemini reads
+  the org staff directory and picks the most *competent* person — e.g. a principal
+  rather than the teacher who failed — then `notifications_dispatcher.py` sends
+  Gmail/SMTP and Telegram alerts. Gated by `notification_settings.auto_escalate_enabled`
+  and `escalation_score_threshold`.
+- **`routes_rubrics.py`**: admin/supervisor-defined weighted rubrics with evidence
+  quotes (`evidence_quotes`, `rubric_scores` in the analysis JSON) and audit logs.
+- **`routes_ico.py` + `ico/`**: Gemini Live voice operator over WebSocket. This is the
+  real-time path; `live.py` is the old orphan. Settings live in `data/ico/settings.json`.
 
 **Org profile grounds the prompts.** `bot_settings["org_profile"]` (JSON:
 name / direction / services / rules / flaws / metrics / summary /
@@ -136,11 +173,9 @@ pipeline behaviour live (`transcribe._transcribe_prompt`, notification gating in
 `_analyze_call`, `local_stt.load` provider, hourly `_retention_worker` in
 `main.py`). `POST /api/calls/reanalyze-all` re-scores analysed calls under the
 current rules; `POST /api/settings/purge-audio` runs the retention purge now.
-- Background execution is inconsistent on purpose-ish: `BackgroundTasks` in some
-  paths, raw `threading.Thread` in `routes_zadarma.py`, a throwaway
-  `ThreadPoolExecutor(max_workers=2)` per Telegram message. **Every path spawns both
-  `_process_call` and `_analyze_call` separately** — `_analyze_call` just waits.
-  If you add an ingest path, you must spawn both or the call hangs in `queued`.
+- Telegram still uses a throwaway `ThreadPoolExecutor(max_workers=2)` per message;
+  upload/reanalyse use `BackgroundTasks`. `_analyze_call` just waits for transcription,
+  so both tasks must always be started together.
 
 Each task constructs its own `Transcriber()`/`Analyzer()` because the async genai
 client cannot cross `asyncio.run()` loops (see the comment at `api.py:20`).
@@ -258,17 +293,16 @@ These are real, verified. Fix opportunistically, but don't be surprised by them.
 **Logic**
 9. ~~`_reanalyse_done_calls` re-ran Gemini over the whole DB on every start~~ —
    **FIXED**: one SQL query, capped at 50 per boot.
-10. `_match_sip_to_user` (`routes_zadarma.py`) does `email LIKE '%<sip>%'`.
-    Effectively always `None`, so **every synced Zadarma call lands with
-    `user_id=NULL`** and is invisible in manager listings. This is the single biggest
-    gap in the Zadarma flow.
+10. ~~`_match_sip_to_user` did `email LIKE '%<sip>%'` and always returned `None`~~ —
+    **FIXED**: `routes_zadarma.py:281` now matches `users.sip_extension` exactly within
+    the org, with an email-substring fallback.
 11. Zadarma `call_type` is hardcoded `"manager"` (`routes_zadarma.py:249`); client is
     always `None`.
 12. `_import_webhook_recording` does an unconditional `time.sleep(45)` per event.
 13. Zadarma webhook dedupe is a raw `source_meta LIKE '%id%'` substring match.
 14. Zadarma sync sends UTC bounds; Zadarma expects account-local time.
-15. **YouTube-ingested calls never get processed** — `youtube.py` creates the row and
-    sets `queued` but nobody spawns `_process_call`/`_analyze_call`. They hang forever.
+15. ~~YouTube-ingested calls never get processed~~ — **FIXED**: `youtube.py:158` now
+    calls `job_queue.enqueue_call_pipeline()`. Same for Zadarma sync/webhook.
 16. `transcribe.py:66` hardcodes `language_code = None`, so `calls.language` is always
     NULL from that path even though `live.py` configures `uz-Latn-UZ`/`en-US`.
 17. `ManagersAdmin.tsx` calls `api.createClient`/`updateClient` when creating **users**
@@ -282,9 +316,8 @@ These are real, verified. Fix opportunistically, but don't be surprised by them.
 21. `CallDetail.tsx:234-238` — dead "stop polling" block with an empty body.
 
 **Dead code you can delete**
-22. `api.py:24-50` — `_transcriber` / `_rest_transcriber` / `_analyzer` singletons and
-    their getters are never called. `live.py` (159 lines, the entire Gemini Live
-    streaming path) is unreachable — there is no WebSocket endpoint registered.
+22. `live.py` (old Gemini Live streaming path) is still unreachable — the WebSocket
+    endpoint lives in `routes_ico.py`. Do not route new work through `live.py`.
 23. `zadarma.py:56` `_request_post` never called. `audio.py:57` `pcm_chunks` never used.
 24. `db.list_users_by_role` (`db.py:249`) never called. `db.list_calls(role=...)`
     takes a `role` param it never uses (`db.py:471`).
@@ -298,6 +331,61 @@ These are real, verified. Fix opportunistically, but don't be surprised by them.
     registered.
 28. `main.py:1018` catch-all `GET /{path}` returns `index.html` for any unmatched
     path, so typo'd API URLs get HTML 200 instead of 404.
+
+## Desktop app (Tauri 2, Linux + Windows) — auto-update
+
+- `src-tauri/` embeds the PyInstaller backend sidecar and, in release builds,
+  navigates the webview to the local FastAPI origin so cookies/CSRF/WS share one
+  origin. The web/server deployment is unaffected by any of this.
+- `tauri-plugin-updater` is registered in the Rust builder. On the frontend,
+  `src/components/DesktopUpdater.tsx` is a **no-op unless `isTauri()`** — web builds
+  never poll GitHub. On desktop it checks once at startup and then hourly, offers
+  a toast with an Install button, then `downloadAndInstall()` + `relaunch()`.
+  Windows uses `installMode: passive`.
+- Endpoint: `https://github.com/BettrOrign/Suhbatdosh/releases/latest/download/latest.json`.
+  Tauri updater signatures are mandatory and cannot be disabled. `pubkey` is in
+  `tauri.conf.json`; the matching private key is **not** in the repo — it lives at
+  `~/.tauri/suhbatdosh.key` and must be added as the GitHub repo secret
+  `TAURI_SIGNING_PRIVATE_KEY` (plus `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, empty for
+  the current key). If that private key is lost, already-shipped installs can
+  never receive updates. Set the env var for local `tauri build` too.
+- Release tags are `v<version>` and must match the `version` in `tauri.conf.json`.
+  `build-desktop.yml` signs artifacts and emits per-OS `latest-linux.json` /
+  `latest-windows.json`; `publish-update-manifest` merges them into one
+  `latest.json` release asset (it cannot be written by both runners).
+- Scripts: `src-tauri/scripts/generate-latest-json.py` and `merge-latest-json.py`
+  are desktop-only build tooling; run them with fake `.sig` files when testing.
+
+## Development environment (OpenCode, free inference, agent skills)
+
+Other agents picking up this repo: this is the local setup, not part of the product.
+
+- **OpenCode config**: `~/.config/opencode/opencode.jsonc` defines a `nous` provider
+  (`@opencode/ai/providers/openai-compatible`) pointing at
+  `http://127.0.0.1:8645/v1` with a dummy bearer (`sk-unused`). Models are
+  `nous/hy4-flash`, `nous/step-3.7-flash`, `nous/solar-mini4` — the three
+  `:free` (/ $0) rows of the Nous Portal catalog. Do not commit a key there.
+- **Where the credentials live**: `hermes proxy start` (Hermes Agent v0.23.3,
+  installed at `/opt/hermes-agent`) runs a local OpenAI-compatible passthrough.
+  It ignores the client bearer and attaches the real Nous Portal credential from
+  `~/.hermes/auth.json`. That token has `expires_in: 3599` — Hermes mints a fresh
+  one **every hour** and refreshes on 401, so no API key is needed in OpenCode.
+  The proxy is a single point of failure: if it is not running, OpenCode gets a
+  connection error. Check with `hermes proxy status`.
+- **Direct alternative**: a Nous Portal Free-plan key in `NOUS_PORTAL_API_KEY`
+  against `https://inference-api.nousresearch.com/v1` also works with the same
+  `:free` model IDs, but requires editing the provider block. Free-plan limits:
+  50 RPM / 500k TPM. Portal terms allow training on payloads unless Privacy Mode
+  is on — keep Uzbek client-call data in mind.
+- **Agent skills**: OpenCode discovers `.opencode/skills/` (project) and
+  `~/.config/opencode/skills/` (global); `.agents/skills/` also works. Only each
+  skill's name+description is loaded until invoked, so unrelated skills cost
+  ~100 tokens each. Skills with `disable-model-invocation: true` are **not**
+  advertised to the model — they only load when the user explicitly names them
+  (`@handoff`, "use the handoff skill"). Local docs were reviewed and deliberately
+  kept minimal; see `skills/` here if present before adding more.
+- **Before saying "done"**: run both test suites (backend `uv run pytest`,
+  `local-stt` pytest) and `cd frontend && npm run lint && npm run build`.
 
 ## Conventions
 

@@ -777,6 +777,12 @@ export const translations: Record<Lang, Record<string, string>> = {
     'escalation.reason_label': 'Reason & Instructions',
     'escalation.reason_placeholder': 'Why this person should resolve it and special instructions…',
     'escalation.dispatch_action': 'Dispatch & Notify Employee',
+    // desktop auto-update (desktop builds only)
+    'update.available': 'Update {version} is ready',
+    'update.install': 'Install & restart',
+    'update.installing': 'Downloading update…',
+    'update.installed': 'Update installed, restarting…',
+    'update.failed': 'Could not install the update',
   },
   uz: {
     // layout / nav
@@ -1554,5 +1560,11 @@ export const translations: Record<Lang, Record<string, string>> = {
     'escalation.reason_label': 'Tayinlash sababi va koʻrsatmalar',
     'escalation.reason_placeholder': 'Nega aynan shu xodim hal qilishi kerakligi haqida…',
     'escalation.dispatch_action': 'Xabarni yuborish va masʼulga topshirish',
+    // desktop auto-update (desktop builds only)
+    'update.available': '{version} yangilanishi tayyor',
+    'update.install': 'Oʻrnatish va qayta ishga tushirish',
+    'update.installing': 'Yangilanish yuklanmoqda…',
+    'update.installed': 'Yangilanish oʻrnatildi, qayta ishga tushirilmoqda…',
+    'update.failed': 'Yangilanishni oʻrnatib boʻlmadi',
   },
 }

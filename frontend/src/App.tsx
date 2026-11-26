@@ -19,6 +19,7 @@ import { Signup } from '@/pages/Signup'
 import TelegramPage from '@/pages/Telegram'
 import { UsersPage } from '@/pages/Users'
 
+import { DesktopUpdater } from '@/components/DesktopUpdater'
 import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { Layout } from '@/components/Layout'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -164,6 +165,7 @@ export default function App() {
       <ThemeProvider attribute="class" defaultTheme="system" enableSystem>
         <BrowserRouter>
           <I18nProvider>
+            <DesktopUpdater />
             <AuthProvider>
               <AuthedShell />
             </AuthProvider>

@@ -17,11 +17,15 @@ jobs:
           - os: ubuntu-latest
             sidecar_name: suhbatdosh-backend
             artifact_name: suhbatdosh-linux
+            manifest_name: latest-linux.json
           - os: windows-latest
             sidecar_name: suhbatdosh-backend.exe
             artifact_name: suhbatdosh-windows
+            manifest_name: latest-windows.json
 
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write # publish tagged installers + latest.json to GitHub Releases
 
     steps:
       - uses: actions/checkout@v4
@@ -71,6 +75,22 @@ jobs:
         shell: bash
         run: |
           ./frontend/node_modules/.bin/tauri build
+        env:
+          # Required for signed updater artifacts. Add both as repo secrets;
+          # the password secret may be empty with the current key.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+      - name: Generate updater manifest
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: src-tauri
+        shell: bash
+        env:
+          UPDATE_VERSION: ${{ github.ref_name }}
+          UPDATE_TAG: ${{ github.ref_name }}
+          UPDATE_MANIFEST_NAME: ${{ matrix.manifest_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python scripts/generate-latest-json.py target/release/bundle
 
       - name: Upload Desktop Installer Artifact
         uses: actions/upload-artifact@v4
@@ -81,6 +101,8 @@ jobs:
             src-tauri/target/release/bundle/msi/*.msi
             src-tauri/target/release/bundle/deb/*.deb
             src-tauri/target/release/bundle/appimage/*.AppImage
+            src-tauri/target/release/bundle/**/*.sig
+            src-tauri/target/release/bundle/${{ matrix.manifest_name }}
           if-no-files-found: warn
 
       - name: Release to GitHub Releases
@@ -92,5 +114,34 @@ jobs:
             src-tauri/target/release/bundle/msi/*.msi
             src-tauri/target/release/bundle/deb/*.deb
             src-tauri/target/release/bundle/appimage/*.AppImage
+            src-tauri/target/release/bundle/**/*.sig
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-update-manifest:
+    name: Publish latest.json to GitHub Release
+    needs: build-desktop
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: manifests
+
+      - name: Merge per-platform manifests
+        run: python src-tauri/scripts/merge-latest-json.py manifests latest.json
+
+      - name: Upload merged manifest
+        uses: softprops/action-gh-release@v2
+        with:
+          files: latest.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

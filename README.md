@@ -92,6 +92,27 @@ Suhbatdosh/
 ./run.sh --stop
 ```
 
+## Desktop app & auto-update
+
+`src-tauri/` builds Linux (AppImage/deb) and Windows (NSIS/MSI) installers that
+bundle a PyInstaller copy of the backend. The web/server deployment does not use
+the updater.
+
+Desktop builds check GitHub Releases for a new version once at startup and then
+hourly, and offer an "Install & restart" prompt. For this to work:
+
+1. Generate a signing keypair once:
+   `cargo tauri signer generate -w ~/.tauri/suhbatdosh.key`
+   (the public key goes into `src-tauri/tauri.conf.json`; never commit the private key).
+2. Add repo secrets `TAURI_SIGNING_PRIVATE_KEY` (private key content) and
+   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (empty if the key has no password).
+3. Tag a commit `v<version>` matching `src-tauri/tauri.conf.json` and push it.
+   The desktop workflow signs the installers, publishes them, and generates a
+   single `latest.json` manifest that the app reads.
+
+Local `tauri build` also needs `TAURI_SIGNING_PRIVATE_KEY` in the environment.
+If the private key is lost, users of already-installed builds cannot be updated.
+
 ## License
 
 MIT

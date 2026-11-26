@@ -1,14 +1,19 @@
-# Suhbatdosh — Call Analytics Platform
+# Suhbatdosh — AI operations service for call centres
 
-Suhbatdosh is a full-stack call analytics platform that provides real-time transcription, analysis, and visualization of voice calls.
+Suhbatdosh is a full-stack AI service for training centres and call centres.
+Recorded-call analysis was the first task; the platform is built to host several
+tasks under one organization account, staff/client directory, dashboard and
+notification layer.
 
 ## Features
 
-- **Real-time Transcription** — Stream audio to Gemini for live transcription
-- **Call Analytics** — Scorecards, sentiment analysis, and summaries
-- **Dashboard** — Interactive charts and call history
-- **Telegram Bot Integration** — Ingest YouTube videos and manage calls via Telegram
-- **Multi-user Support** — Client, manager, and admin roles
+- **Call analytics** — transcription, scorecards, coaching points, evidence quotes
+- **Live voice operator** — real-time Gemini Live voice sessions (`ico/`)
+- **Telegram** — bot UI, inquiry reading, digests, alert delivery
+- **Clients & admissions** — lead extraction, pipeline stages, test scheduling
+- **Rubrics & escalation** — configurable scoring, AI-routed problem alerts
+- **Desktop app** — Linux/Windows Tauri builds with GitHub-based auto-update
+- **Multi-tenant roles** — admin, supervisor (`yonalish`), manager, receptionist
 
 ## Tech Stack
 

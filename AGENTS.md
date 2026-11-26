@@ -4,18 +4,114 @@ Read this before touching anything. It is the map of the codebase.
 
 ## What the product is
 
-**Suhbatdosh** = AI call-analytics SaaS for training centres / call centres in Uzbekistan.
+**Suhbatdosh** is an AI operations service for training centres / call centres in
+Uzbekistan. **Call analytics is the first and currently deepest task, not the whole
+product** — the product is going to be a multi-task service. Think: one org account,
+one staff/client directory, one dashboard and notification layer, with several AI
+tasks attached to it. Tasks already present alongside recorded-call analysis:
 
-Flow: **Zadarma PBX records a call → Suhbatdosh downloads it → transcribes (Gemini,
-or locally in private mode) → Gemini scores & coaches → dashboard + Telegram show
-the result.**
+- recorded-call scoring & coaching (the flow below),
+- live voice operator (`ico/` — real-time Gemini Live),
+- Telegram inquiries and message reading (`telegram_bot.py`, `telegram_reader.py`),
+- client/admissions pipeline driven by `analysis.lead_extraction`,
+- configurable rubrics and problem escalation to the right staff member.
 
-The business pitch: a manager or receptionist takes a call, the centre wants to find
-*where the rep lost the client* (a "flaw" / nuqson) and fix it fast. So the unit of
-value is the **scorecard + coaching points** on a call, not the transcript.
+**Design consequence:** do not assume every future input is a recorded call, and do
+not build a new task as a separate silo. Reuse `org_id` scoping, roles, notifications,
+clients/users and the Uzbek AI prompt contract.
+
+The call task today: **Zadarma PBX records a call → Suhbatdosh downloads it →
+transcribes (Gemini, or locally in private mode) → Gemini scores & coaches →
+dashboard + Telegram show the result.**
+
+The business pitch for that task: a manager or receptionist takes a call, the
+centre wants to find *where the rep lost the client* (a "flaw" / nuqson) and fix it
+fast. So the unit of value is the **scorecard + coaching points**, not the transcript.
 
 Language reality: UI is `uz` + `en`. **All AI prompts are Uzbek** and instruct the
 model to answer in Uzbek, even for Russian-language calls. Keep that contract.
+
+## Target architecture (decided direction — cloud-first SaaS)
+
+This is the direction, not the current state. Read it before designing new features.
+
+**Deployment truth:** Suhbatdosh is primarily a **cloud service** that gives each
+company its own isolated container/tenant. The Tauri desktop build is either a
+*local mode* for one company or an *on-prem package* for enterprise — not a third
+competing architecture. Web/server and desktop must converge on the same tenant code.
+
+**Two planes, two dashboards:**
+
+- **Control plane (operator only, not built yet)** — what *we* run: create/suspend
+  companies, set plan and quotas, see usage/cost/health, roll out versions, feature
+  flags, keys, audit, backup/restore. No customer ever sees this.
+- **Tenant / data plane** — what a company buys: the current app (`Analytics`,
+  `Calls`, `Clients`, `Users`, `Rubrics`, `Escalations`, `Settings`). The **company
+  admin is the leader of that company** and has full rights inside it.
+
+Three role levels, never two: platform operator → company admin → employees /
+supervisors / receptionists.
+
+**Tenant abstraction to build toward:** every tenant has `id`, `slug`, `plan`,
+`status`, `db_path`, `data_dir`, `limits`, and its own memory — `org_profile`,
+`bot_settings`, `rubrics`, clients, transcripts/audio, telegram rows, tags,
+`ico/knowledge.md`, audit log. Everything resolves through a `TenantContext`.
+Today these are mostly `org_id` rows in one SQLite file with absolute paths into a
+shared `data/audio` — that is level 1 below, not a real container. **Verified
+Phase 0 gaps:** `ico/knowledge.md`, `ico/prompt.md`, `ico/org_profile.json` and
+`ico/school.db` are **global** files (not per-tenant); `youtube.py:158` and
+`telegram_reader.py:26,38,89` anchor to `org_id=1`; `audio.resolve_audio_path`
+falls back to a shared directory by filename. `test_phase0_fixes.py` has one narrow
+two-org purge test, not an isolation suite.
+
+**Isolation levels (Zukko-style services offer these as plans):**
+1. row-level `org_id` — where we are; one missing `WHERE` leaks data
+2. schema-per-tenant — stronger, still one DB
+3. DB/file + storage dir per tenant — real boundary, cheap backup/export/delete
+4. container/pod per tenant — own process, volume, CPU/RAM limits; enterprise/on-prem
+
+Target: introduce the tenant abstraction now so 1→3 is configuration, not a rewrite;
+reserve 4 for enterprise. Control is achieved by **metering + enforced quotas +
+audit + staged rollout**, not by one big settings screen.
+
+**What must be true for real isolation:**
+- every SQL read/write scoped by `org_id`; every job carries `org_id`
+- every file/audio/knowledge path namespaced by tenant
+- every AI prompt uses that tenant's profile/knowledge; no global prompt file
+- auth tokens carry the tenant; cross-tenant resource IDs rejected on *every* endpoint
+- quotas enforced centrally (tokens, storage, minutes, seats) so one company cannot
+  drain the shared AI budget
+- every action lands in `audit_logs`
+- a test suite proves isolation: create org A + org B, assert A cannot read B anywhere
+
+**Roadmap:**
+- Phase 0 — cloud-first is the truth; desktop becomes local/on-prem packaging.
+- Phase 1 — tenant boundary: `TenantContext`, tenant-scoped storage, isolation tests.
+  **Write the isolation test suite first** — it tells us how far we actually are.
+- Phase 2 — control plane: provisioning, plans/limits, usage metering, operator UI.
+- Phase 3 — per-tenant DB file + volume; containers for enterprise tier.
+- Phase 4 — billing, staged rollouts, observability, backup/restore, data residency
+  (Uzbek clients care about this).
+
+## Agent orchestration (how subagents are supervised)
+
+The primary `build` agent is the **lead**. Subagent output is a proposal, not proof.
+
+- Lead owns planning, scope, integration, `AGENTS.md` / `README.md` / workflows,
+  and the final decision. Subagents never edit those, and never edit another
+  agent's area. No two agents edit the same file in one round.
+- Project subagents live in `.opencode/agents/` with distinct models: `backend`
+  (FastAPI/SQLite/AI pipeline), `frontend` (React/TS/i18n), `checker` (read-only
+  verification + isolation/security audit).
+- Every delegation states: files in scope, acceptance criteria, and the exact
+  verification command. Every agent returns the same handoff shape: **task, files
+  changed, verification result, risks found, follow-ups for other agents**.
+- Nothing is "done" until `checker` has run the verification stack and reported no
+  critical finding in its area. The lead independently inspects the diff and
+  re-runs the decisive command before accepting a claim.
+- Conflicting findings are resolved by the lead and the decision is recorded here.
+  Architecture/convention changes must be written back into `AGENTS.md` in the
+  same round as the code.
 
 ## Repo layout
 
